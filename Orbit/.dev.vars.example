@@ -1,0 +1,22 @@
+# Orbit 2.0 本地服务端默认 AI 与搜索密钥配置示例
+# 复制本文件为 .dev.vars 后填入你的密钥（.dev.vars 已被 .gitignore 忽略，不会泄露）
+# 如果此处不填，也可以直接在网站右上角「AI 与搜索配置」中由浏览器本地填写覆盖（BYOK 模式）
+
+# 1. OpenAI 兼容大模型接口（支持 DeepSeek / 阿里云百炼 Qwen / OpenAI / 硅基流动 / OpenRouter 等）
+LLM_BASE_URL=https://api.deepseek.com/v1
+LLM_API_KEY=
+LLM_MODEL=deepseek-chat
+
+# 常用国内/海外兼容地址参考：
+# DeepSeek:   https://api.deepseek.com/v1                        模型: deepseek-chat
+# 阿里云百炼: https://dashscope.aliyuncs.com/compatible-mode/v1   模型: qwen-plus
+# 硅基流动:   https://api.siliconflow.cn/v1                       模型: deepseek-ai/DeepSeek-V3
+# OpenAI:     https://api.openai.com/v1                           模型: gpt-4.1-mini
+
+# 2. 可选：联网搜岗 API（支持 bocha 博查 / tavily / serper）
+# 未配置时仍可使用「公开招聘链接抓取」与「多岗位文本批量初筛」
+SEARCH_PROVIDER=bocha
+SEARCH_API_KEY=
+
+# 3. 可选：GitHub Personal Access Token（用于提高公开仓库读取速率限制，不填也可匿名读取公开仓库）
+GITHUB_TOKEN=
