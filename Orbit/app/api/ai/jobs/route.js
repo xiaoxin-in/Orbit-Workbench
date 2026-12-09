@@ -1,4 +1,13 @@
-import { AIError, aiJsonResponse, callLLMJson, handleAIError, resolveAIConfig } from "../../../../lib/ai";
+import {
+  AIError,
+  aiJsonResponse,
+  buildVisionContent,
+  callLLM,
+  callLLMJson,
+  handleAIError,
+  resolveAIConfig,
+  validateImageDataUrls,
+} from "../../../../lib/ai";
 import { cleanUrl, inferDirection, verdicts } from "../../../../lib/domain";
 import { getRolePlaybook, ROLE_FAMILIES, TRUTHFULNESS_RULES } from "../../../../lib/playbooks";
 import { fetchPublicPageText, searchWebJobs } from "../../../../lib/search";
@@ -12,16 +21,19 @@ function summarizeCandidateContext(profile = {}, experiences = [], projects = []
     .join("、");
 
   const expSummary = (experiences || [])
-    .slice(0, 8)
+    .slice(0, 6)
     .map(
       (e, idx) =>
-        `[经历${idx + 1}] ${e.kind} | ${e.title} (${e.role || "成员"})：背景=${e.context || "无"}；动作=${e.actions || "无"}；结果=${e.results || "无"}；技能=${(e.skills || []).join("、")}`
+        `[经历${idx + 1}] ${e.kind} | ${e.title} (${e.role || "成员"})：动作=${(e.actions || "").slice(0, 260)}；结果=${(e.results || "").slice(0, 200)}；技能=${(e.skills || []).join("、")}`
     )
     .join("\n");
 
   const projSummary = (projects || [])
-    .slice(0, 6)
-    .map((p, idx) => `[项目${idx + 1}] ${p.title}：${p.summary || ""}；成果=${p.result || ""}；技能=${(p.skills || []).join("、")}`)
+    .slice(0, 5)
+    .map(
+      (p, idx) =>
+        `[项目${idx + 1}] ${p.title}：${(p.summary || "").slice(0, 220)}；成果=${(p.result || "").slice(0, 180)}；技能=${(p.skills || []).join("、")}`
+    )
     .join("\n");
 
   return `
@@ -41,7 +53,7 @@ ${projSummary || "（暂无录入项目）"}
 `.trim();
 }
 
-function sanitizeJobOutput(item = {}, fallbackUrl = "") {
+function sanitizeJobOutput(item = {}, fallbackUrl = "", defaultSource = "AI 解析") {
   const verdict = verdicts.includes(item.verdict) ? item.verdict : "建议定制冲刺";
   const tags = Array.isArray(item.tags)
     ? item.tags
@@ -60,8 +72,8 @@ function sanitizeJobOutput(item = {}, fallbackUrl = "") {
     location: (item.location || "").toString().trim().slice(0, 120),
     direction: (item.direction || inferDirection(`${item.title || ""} ${item.jd || ""}`)).toString().trim().slice(0, 80),
     url: cleanUrl(item.url || fallbackUrl),
-    source: (item.source || (fallbackUrl ? "链接导入" : "AI 解析")).toString().trim().slice(0, 120),
-    jd: (item.jd || item.requirements || "").toString().trim().slice(0, 30000),
+    source: (item.source || (fallbackUrl ? "链接导入" : defaultSource)).toString().trim().slice(0, 120),
+    jd: (item.jd || item.extractedJd || item.requirements || "").toString().trim().slice(0, 30000),
     requirements: (item.requirements || item.jd || "").toString().trim().slice(0, 20000),
     deadline: /^\d{4}-\d{2}-\d{2}$/.test(item.deadline || "") ? item.deadline : "",
     tags,
@@ -90,82 +102,141 @@ export async function POST(req) {
 
     if (action === "analyze") {
       let rawText = (body.jdText || "").toString().trim();
-      let sourceUrl = cleanUrl(body.url || "");
+      const sourceUrl = cleanUrl(body.url || "");
+      const hasImages = Array.isArray(body.images) && body.images.length > 0;
+      const validImages = hasImages ? validateImageDataUrls(body.images) : [];
 
-      if (!rawText && sourceUrl) {
+      // If screenshots are supplied and a separate visionModel is configured, first OCR via visionModel,
+      // then run structured diagnosis on the main model. If same model is multimodal, do it in one pass!
+      if (validImages.length > 0 && config.visionModel && config.visionModel !== config.model) {
+        const ocrText = await callLLM(config, {
+          isVision: true,
+          temperature: 0.1,
+          messages: [
+            {
+              role: "user",
+              content: buildVisionContent(
+                "请逐字准确提取截图中所有与岗位招聘相关的信息（包括公司名、岗位名、城市、薪资、毕业届别/出勤要求、岗位职责、任职要求、投递方式或网址），保持分段清晰，不要遗漏细节，不要输出额外解释。",
+                validImages
+              ),
+            },
+          ],
+        });
+        rawText = rawText ? `${ocrText}\n\n${rawText}` : ocrText;
+      }
+
+      if (!rawText && !validImages.length && sourceUrl) {
         const fetched = await fetchPublicPageText(sourceUrl);
         rawText = `${fetched.title ? `网页标题：${fetched.title}\n` : ""}${fetched.text}`;
       }
-      if (!rawText) {
-        throw new AIError("请提供招聘 JD 文本或可公开访问的岗位链接。", 400, "EMPTY_JD");
+
+      if (!rawText && !validImages.length) {
+        throw new AIError("请上传岗位截图、粘贴 JD 文本，或填入可公开访问的岗位链接。", 400, "EMPTY_JD");
       }
 
+      const useDirectVision = validImages.length > 0 && (!config.visionModel || config.visionModel === config.model);
       const roughDir = inferDirection(rawText);
       const playbook = getRolePlaybook(body.direction || roughDir);
 
-      const result = await callLLMJson(config, {
-        temperature: 0.2,
-        maxTokens: 3200,
-        messages: [
-          {
-            role: "system",
-            content: `你是资深校招与实习求职导师（遵循 GetOffer 四分类 JD 诊断法），服务覆盖所有技术互联网岗位（${presetDirections}）及其他任意行业实习。
+      const systemPrompt = `你是资深校招与实习求职导师（遵循 GetOffer 四分类 JD 诊断法），服务覆盖所有技术互联网岗位（${presetDirections}）及其他任意行业实习。
 ${TRUTHFULNESS_RULES}
 
-当前参考岗位视角（若 JD 为其他行业岗位，请直接从 JD 日常核心交付物动态倒推硬技能与软技能）：
+当前参考岗位视角（若为其他行业岗位，请从日常核心交付物动态倒推硬技能与软技能）：
 - 重点核查产物证据：${playbook.evidenceFocus}
 - 避免的错误跳跃：${playbook.pitfall}
 
-请将岗位 JD 与候选人画像/真实经历库逐项比对，严格输出 JSON 对象（不要输出任何 JSON 以外的说明）：
+${useDirectVision ? "请先完整识别截图中所有的招聘文字写入 extractedJd 字段，再" : "请"}将岗位 JD 与候选人画像/真实经历库逐项比对，直接输出纯 JSON 对象（严禁输出任何 JSON 以外的前后缀说明）：
 {
-  "company": "公司名称",
+  ${useDirectVision ? '"extractedJd": "从截图中完整提取出的招聘原文（含公司、岗位、职责、要求等全部细节）",\n  ' : ""}"company": "公司名称（未知填 目标企业）",
   "title": "岗位名称",
-  "location": "工作城市（未写则留空）",
-  "direction": "优先归入 [${presetDirections}] 之一；若属于其他行业则填准确方向名（如 金融投研 / 游戏策划 / 品牌市场）",
+  "location": "工作城市（未写留空）",
+  "direction": "优先归入 [${presetDirections}] 之一；其他行业填准确方向名",
+  "url": "若原文或截图中含投递网址则提取，否则空字符串",
   "deadline": "YYYY-MM-DD 或空字符串",
   "requirements": "提炼后的核心职责与任职要求摘要",
   "tags": [
-    { "name": "具体硬技能或核心能力名（精炼，2~12字）", "optional": false, "group": "若是多语言/多工具任选其一则填 '编程语言任选' 或对应分组，否则留空" }
+    { "name": "具体硬技能或核心能力名（2~12字）", "optional": false, "group": "多语言任选填 '编程语言任选'，否则留空" }
   ],
-  "hardGate": "核对毕业届别、每周出勤天数、实习月数、学历专业、城市等硬门槛；无冲突则留空字符串，有冲突或待核实请直白写出",
-  "verdict": "必须四选一：'方向版可直接投' | '建议定制冲刺' | '需先补齐短板' | '硬条件不符'",
-  "verdictSummary": "1~2句直白结论：说明为什么给这个判断，以及当下最高优的一步动作（不给虚假录用率百分比）",
+  "hardGate": "核对毕业届别、每周出勤天数、实习月数、学历专业、城市等硬门槛；无冲突留空字符串，有冲突直白写出",
+  "verdict": "四选一：'方向版可直接投' | '建议定制冲刺' | '需先补齐短板' | '硬条件不符'",
+  "verdictSummary": "1~2句直白结论：说明判断依据及当下最高优的一步动作",
   "alignment": {
     "direct": ["有直接证据的要求（指明对应候选人哪段经历/技能）"],
-    "transferable": ["有可迁移证据的要求（说明如何将现有课程/项目经历翻译过去）"],
-    "toVerify": ["待核实的要求（材料没写清、需向候选人确认是否做过）"],
-    "gaps": ["明确差距（当前确实缺失的核心技能或交付物证据）"],
-    "verifyQuestions": ["把待核实项合并为 2~5 个简短具体的小问题，问清是否做过及具体动作"]
+    "transferable": ["有可迁移证据的要求（说明如何把现有经历翻译过去）"],
+    "toVerify": ["待核实的要求（材料没写清、需确认是否做过）"],
+    "gaps": ["明确差距（当前缺失的核心技能或交付物证据）"],
+    "verifyQuestions": ["把待核实项合并为 2~4 个简短具体的小问题"]
   }
-}`,
-          },
+}`;
+
+      const userPromptText = `${candidateCtx}\n\n岗位来源链接：${sourceUrl || "未提供"}${
+        rawText ? `\n岗位原文：\n${rawText.slice(0, 15000)}` : "\n请从附带的招聘截图中完整读取岗位 JD 并完成匹配诊断。"
+      }`;
+
+      const result = await callLLMJson(config, {
+        temperature: 0.2,
+        isVision: useDirectVision,
+        messages: [
+          { role: "system", content: systemPrompt },
           {
             role: "user",
-            content: `${candidateCtx}\n\n待分析的岗位来源链接：${sourceUrl || "未提供"}\n岗位原文：\n${rawText.slice(0, 18000)}`,
+            content: useDirectVision ? buildVisionContent(userPromptText, validImages) : userPromptText,
           },
         ],
       });
 
-      const job = sanitizeJobOutput({ ...result, jd: result?.jd || rawText }, sourceUrl);
+      const finalJd = (result?.extractedJd || rawText || result?.jd || result?.requirements || "").toString().trim();
+      const job = sanitizeJobOutput(
+        { ...result, jd: finalJd },
+        sourceUrl,
+        validImages.length ? "截图识别" : "AI 解析"
+      );
       return aiJsonResponse({ job });
     }
 
     if (action === "batch_screen") {
       const rawBatch = (body.rawBatchText || "").toString().trim();
-      if (!rawBatch) {
-        throw new AIError("请粘贴至少一条岗位招聘文本。", 400, "EMPTY_BATCH");
+      const hasImages = Array.isArray(body.images) && body.images.length > 0;
+      const validImages = hasImages ? validateImageDataUrls(body.images) : [];
+
+      if (!rawBatch && !validImages.length) {
+        throw new AIError("请粘贴岗位招聘文本或上传招聘截图。", 400, "EMPTY_BATCH");
       }
+
+      let combinedBatch = rawBatch;
+      let useDirectVision = false;
+      if (validImages.length > 0) {
+        if (config.visionModel && config.visionModel !== config.model) {
+          const ocrText = await callLLM(config, {
+            isVision: true,
+            temperature: 0.1,
+            messages: [
+              {
+                role: "user",
+                content: buildVisionContent("请完整提取截图中出现的所有岗位招聘信息原文，按岗位分段保留全部细节。", validImages),
+              },
+            ],
+          });
+          combinedBatch = combinedBatch ? `${ocrText}\n\n${combinedBatch}` : ocrText;
+        } else {
+          useDirectVision = true;
+        }
+      }
+
+      const userPromptText = `${candidateCtx}\n\n${
+        combinedBatch ? `用户提供的招聘文本：\n${combinedBatch.slice(0, 18000)}` : "请识别附带截图中的全部招聘岗位并逐一初筛。"
+      }`;
 
       const result = await callLLMJson(config, {
         temperature: 0.2,
-        maxTokens: 4096,
+        isVision: useDirectVision,
         messages: [
           {
             role: "system",
-            content: `你是校招实习岗位批量初筛 Agent。用户从微信群、牛客、小红书或招聘页一次性粘贴了 1~8 条混杂的实习招聘信息。
+            content: `你是校招实习岗位批量初筛 Agent。用户提供了 1~8 条实习招聘文本或截图。
 ${TRUTHFULNESS_RULES}
 
-请将其拆分为独立的岗位列表，结合候选人画像逐一核查硬性条件（届别、每周出勤天数、实习时长、城市、专业）与经历匹配情况，严格输出如下 JSON 对象：
+请将其拆分为独立的岗位列表，结合候选人画像逐一核查硬性条件（届别、每周出勤天数、实习时长、城市、专业）与经历匹配情况，直接输出纯 JSON 对象：
 {
   "summary": "本次初筛总体建议（1~2句话，指出哪几个最值得优先投递）",
   "jobs": [
@@ -175,8 +246,8 @@ ${TRUTHFULNESS_RULES}
       "location": "城市",
       "direction": "优先归入 [${presetDirections}] 或准确行业岗位名",
       "url": "原文中附带的合法 http/https 链接，无则空字符串",
-      "source": "批量快筛",
-      "jd": "该岗位的完整招聘描述原文",
+      "source": "${validImages.length ? "截图初筛" : "批量快筛"}",
+      "jd": "该岗位的职责与任职要求完整整理",
       "requirements": "核心要求提炼",
       "deadline": "YYYY-MM-DD 或空字符串",
       "tags": [{ "name": "核心技能标签", "optional": false, "group": "" }],
@@ -196,12 +267,14 @@ ${TRUTHFULNESS_RULES}
           },
           {
             role: "user",
-            content: `${candidateCtx}\n\n用户批量粘贴的招聘文本：\n${rawBatch.slice(0, 22000)}`,
+            content: useDirectVision ? buildVisionContent(userPromptText, validImages) : userPromptText,
           },
         ],
       });
 
-      const jobs = (result?.jobs || []).map((j) => sanitizeJobOutput(j));
+      const jobs = (result?.jobs || []).map((j) =>
+        sanitizeJobOutput(j, "", validImages.length ? "截图初筛" : "批量快筛")
+      );
       return aiJsonResponse({
         summary: (result?.summary || `已为你识别并初筛 ${jobs.length} 个实习岗位。`).toString(),
         jobs,
@@ -221,7 +294,7 @@ ${TRUTHFULNESS_RULES}
       if (!searchResults.length) {
         return aiJsonResponse({
           query: builtQuery,
-          summary: "未检索到匹配的公开实习页面，建议尝试调整关键词（如具体岗位名+城市+实习），或直接粘贴招聘链接/文本进行初筛。",
+          summary: "未检索到匹配的公开实习页面，建议尝试调整关键词（如具体岗位名+城市+实习），或直接使用截图/粘贴文本初筛。",
           jobs: [],
         });
       }
@@ -232,7 +305,6 @@ ${TRUTHFULNESS_RULES}
 
       const result = await callLLMJson(config, {
         temperature: 0.25,
-        maxTokens: 4096,
         messages: [
           {
             role: "system",
@@ -275,7 +347,7 @@ ${TRUTHFULNESS_RULES}
         ],
       });
 
-      const jobs = (result?.jobs || []).map((j) => sanitizeJobOutput(j));
+      const jobs = (result?.jobs || []).map((j) => sanitizeJobOutput(j, "", "联网公开检索"));
       return aiJsonResponse({
         query: builtQuery,
         summary: (result?.summary || `从公开网页中筛选出 ${jobs.length} 个相关实习岗位。`).toString(),

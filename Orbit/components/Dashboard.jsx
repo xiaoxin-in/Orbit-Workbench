@@ -225,7 +225,7 @@ export default function Dashboard({ seed, rev, date, mode }) {
     (err) => {
       const msg = err?.message || "AI 请求失败，请稍后重试";
       toast(msg);
-      if (["MISSING_API_KEY", "MISSING_SEARCH_KEY", "AUTH_FAILED"].includes(err?.code)) {
+      if (["MISSING_API_KEY", "MISSING_SEARCH_KEY", "AUTH_FAILED", "VISION_NOT_SUPPORTED", "MODEL_NOT_FOUND"].includes(err?.code)) {
         setDialog({ type: "settings" });
       }
     },

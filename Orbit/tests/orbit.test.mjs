@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { extractJson, validateExternalUrl } from "../lib/ai.js";
+import {
+  buildVisionContent,
+  extractJson,
+  parseNonStreamPayload,
+  parseSSEText,
+  stripThinkingBlocks,
+  validateExternalUrl,
+  validateImageDataUrls,
+} from "../lib/ai.js";
 import { checkHardGates, diff, inferDirection, initial, normalizeState, parseJD, score } from "../lib/domain.js";
 import { parseGithubRepoInput } from "../lib/github.js";
+import { planImageSlices } from "../lib/image-tools.js";
 import { getRolePlaybook, INTERVIEW_ROUNDS, RESUME_THEMES } from "../lib/playbooks.js";
 import { parsePatch } from "../lib/schema.js";
 import { htmlToReadableText } from "../lib/search.js";
@@ -110,4 +119,63 @@ test("SSRF URL guard, JSON extraction, GitHub repo parser, and playbooks", () =>
   assert.equal(customPlaybook.category, "自定义方向");
   assert.equal(RESUME_THEMES.length, 6);
   assert.equal(Object.keys(INTERVIEW_ROUNDS).length, 4);
+});
+
+test("SSE streaming, thinking-model <think> stripping, and array content blocks", () => {
+  const withThink = "<think>先分析 { fake: 1 } 是否冲突</think>\n{\"company\":\"字节跳动\",\"title\":\"后端实习生\"}";
+  assert.equal(stripThinkingBlocks(withThink), '{"company":"字节跳动","title":"后端实习生"}');
+  assert.equal(extractJson(withThink).company, "字节跳动");
+
+  const sseRaw = [
+    'data: {"choices":[{"delta":{"reasoning_content":"正在核对届别..."}}]}',
+    'data: {"choices":[{"delta":{"content":"{\\"company\\":\\"美团\\","}}]}',
+    'data: {"choices":[{"delta":{"content":"\\"verdict\\":\\"方向版可直接投\\"}"},"finish_reason":"stop"}]}',
+    "data: [DONE]",
+  ].join("\n");
+
+  const sseParsed = parseSSEText(sseRaw);
+  assert.equal(sseParsed.reasoning, "正在核对届别...");
+  assert.equal(sseParsed.finishReason, "stop");
+  assert.equal(extractJson(sseParsed.content).company, "美团");
+
+  const arrayPayload = {
+    choices: [
+      {
+        finish_reason: "stop",
+        message: {
+          content: [
+            { type: "thinking", text: "internal reasoning" },
+            { type: "text", text: '{"company":"腾讯"}' },
+          ],
+        },
+      },
+    ],
+  };
+  const nonStream = parseNonStreamPayload(arrayPayload);
+  assert.equal(extractJson(nonStream.content).company, "腾讯");
+});
+
+test("screenshot vision validation and long-screenshot vertical slicing", () => {
+  const sampleImg = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const validated = validateImageDataUrls([sampleImg]);
+  assert.equal(validated.length, 1);
+
+  const visionMsg = buildVisionContent("请识别岗位截图", validated);
+  assert.equal(visionMsg.length, 2);
+  assert.equal(visionMsg[0].type, "text");
+  assert.equal(visionMsg[1].type, "image_url");
+  assert.equal(visionMsg[1].image_url.url, sampleImg);
+
+  assert.throws(() => validateImageDataUrls([]), /至少上传/);
+  assert.throws(() => validateImageDataUrls(["https://example.com/a.png"]), /格式无效/);
+
+  // Normal screenshot stays 1 slice
+  const normalPlan = planImageSlices(1200, 1800);
+  assert.equal(normalPlan.slices.length, 1);
+
+  // Tall mobile long screenshot (e.g. 2160 x 14000) is downscaled to 1400px wide and sliced with overlap
+  const tallPlan = planImageSlices(2160, 14000);
+  assert.equal(tallPlan.outWidth, 1400);
+  assert.ok(tallPlan.slices.length >= 3);
+  assert.ok(tallPlan.slices[1].y < tallPlan.slices[0].h, "consecutive slices overlap so text lines are not split");
 });

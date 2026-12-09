@@ -4,12 +4,14 @@ import {
   AlertTriangle,
   BookOpenCheck,
   BriefcaseBusiness,
+  Camera,
   Check,
   CheckCircle2,
   ExternalLink,
   FolderGit2,
   GitBranch,
   GraduationCap,
+  ImagePlus,
   KeyRound,
   ListChecks,
   Loader2,
@@ -20,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { buildAIHeaders, LLM_PRESETS, loadAISettings, postAI, saveAISettings } from "../lib/client-ai";
+import { imageFilesFromClipboard, makeVisionTestImage, screenshotToDataUrls } from "../lib/image-tools";
 import {
   buildLocalAlignment,
   cleanUrl,
@@ -96,13 +99,18 @@ const emptyJob = {
 };
 
 function JobForm({ id }) {
-  const { s, today, open, close, commit, toast, handleAIException } = useApp();
+  const { s, today, open, close, commit, toast } = useApp();
   const old = s.jobs.find((j) => j.id === id);
   const [v, set] = useState(
     old ? { ...old, tagText: (old.tags || []).map((x) => x.name).join("、") } : { ...emptyJob }
   );
+  const [screenshots, setScreenshots] = useState([]); // Array<{ id, name, dataUrls }>
+  const [dragOver, setDragOver] = useState(false);
   const [err, setErr] = useState("");
+  const [errCode, setErrCode] = useState("");
   const [analyzing, setAnalyzing] = useState(false);
+  const [analyzeHint, setAnalyzeHint] = useState("");
+  const shotInputRef = useRef(null);
   const prev = useRef(parseJD(old?.jd || "", s.profile));
   const change = (key, value) => set((f) => ({ ...f, [key]: value }));
 
@@ -128,16 +136,21 @@ function JobForm({ id }) {
     });
   }
 
-  async function runAIDiagnosis() {
-    if (!v.jd.trim() && !v.url.trim()) {
-      setErr("请先粘贴招聘 JD 文本或填入公开岗位链接。");
+  async function runAIDiagnosis(overrideImages = null) {
+    const activeImages = overrideImages ?? screenshots.flatMap((x) => x.dataUrls);
+    if (!activeImages.length && !v.jd.trim() && !v.url.trim()) {
+      setErr("请先上传/粘贴岗位截图、粘贴招聘 JD 文本，或填入公开岗位链接。");
+      setErrCode("");
       return;
     }
     setErr("");
+    setErrCode("");
     setAnalyzing(true);
+    setAnalyzeHint(activeImages.length ? "正在读取截图文字并进行四分类匹配诊断…" : "AI 正在解析 JD 与四分类匹配诊断…");
     try {
       const res = await postAI("/api/ai/jobs", {
         action: "analyze",
+        images: activeImages,
         jdText: v.jd,
         url: v.url,
         direction: v.direction,
@@ -162,11 +175,53 @@ function JobForm({ id }) {
         verdictSummary: j.verdictSummary || "",
         alignment: j.alignment || f.alignment,
       }));
-      toast("已完成 AI 提取与 GetOffer 四分类匹配诊断！");
+      toast(activeImages.length ? "已从截图提取 JD 并完成四分类匹配诊断！" : "已完成 AI 提取与 GetOffer 四分类匹配诊断！");
     } catch (e) {
-      handleAIException(e);
+      const msg = e?.message || "AI 识别失败，请稍后重试。";
+      setErr(msg);
+      setErrCode(e?.code || "");
+      toast(msg);
     } finally {
       setAnalyzing(false);
+      setAnalyzeHint("");
+    }
+  }
+
+  async function ingestScreenshotFiles(files) {
+    const list = Array.from(files || []).filter((f) => String(f.type || "").startsWith("image/"));
+    if (!list.length) return;
+    setErr("");
+    setErrCode("");
+    setAnalyzing(true);
+    setAnalyzeHint("正在压缩处理截图…");
+    try {
+      const added = [];
+      for (const file of list.slice(0, 4)) {
+        const dataUrls = await screenshotToDataUrls(file);
+        added.push({
+          id: uid(),
+          name: file.name || "剪贴板截图.jpg",
+          dataUrls,
+        });
+      }
+      const merged = [...screenshots, ...added].slice(0, 6);
+      setScreenshots(merged);
+      const allDataUrls = merged.flatMap((x) => x.dataUrls).slice(0, 8);
+      await runAIDiagnosis(allDataUrls);
+    } catch (e) {
+      setAnalyzing(false);
+      setAnalyzeHint("");
+      const msg = e?.message || "读取截图失败";
+      setErr(msg);
+      toast(msg);
+    }
+  }
+
+  function handlePaste(e) {
+    const imgFiles = imageFilesFromClipboard(e);
+    if (imgFiles.length > 0) {
+      e.preventDefault();
+      void ingestScreenshotFiles(imgFiles);
     }
   }
 
@@ -187,8 +242,9 @@ function JobForm({ id }) {
   async function submit(e) {
     e.preventDefault();
     setErr("");
+    setErrCode("");
     if (!v.company.trim() || !v.title.trim() || !v.jd.trim()) {
-      setErr("请补充公司、岗位名称和 JD 原文。");
+      setErr("请补充公司、岗位名称和 JD 原文（若已选截图，请先等待或点击「识别截图」提取文字）。");
       return;
     }
     if (v.url && !cleanUrl(v.url)) {
@@ -210,30 +266,105 @@ function JobForm({ id }) {
       tags: names(tagText).map((name) => known.find((t) => t.name === name) || { name, optional: false, group: "" }),
       added: old?.added || today,
       updated: at,
-      source: old && old.jd === v.jd && old.url === v.url ? old.source : "个人录入",
+      source: screenshots.length ? "截图识别" : old && old.jd === v.jd && old.url === v.url ? old.source : "个人录入",
       history: [...(old?.history || []), ...((old?.stage || stages[0]) !== v.stage ? [{ at, stage: v.stage }] : [])],
     };
     if (await commit((d) => saveJob(d, j, old, today), "岗位已保存，备战计划已同步更新")) close();
   }
 
   return (
-    <form onSubmit={submit}>
+    <form onSubmit={submit} onPaste={handlePaste}>
       <div className="form-body">
+        <div
+          className={"shot-dropzone " + (dragOver ? "over" : "")}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOver(false);
+            if (!analyzing) void ingestScreenshotFiles(e.dataTransfer?.files);
+          }}
+        >
+          <input
+            ref={shotInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            multiple
+            style={{ display: "none" }}
+            onChange={(e) => {
+              const files = e.target.files;
+              e.target.value = "";
+              void ingestScreenshotFiles(files);
+            }}
+          />
+          <div className="shot-head">
+            <span className="shot-icon">
+              <Camera size={19} />
+            </span>
+            <div>
+              <b>直接识别招聘截图（支持手机长截图、多图与 Ctrl+V 直接粘贴）</b>
+              <small>截完图后直接按 Ctrl+V，或点击右侧按钮上传图片，AI 会自动提取 JD 原文并完成匹配诊断</small>
+            </div>
+            <button
+              type="button"
+              className="secondary sm-btn"
+              disabled={analyzing}
+              onClick={() => shotInputRef.current?.click()}
+            >
+              <ImagePlus size={15} /> 上传截图
+            </button>
+          </div>
+
+          {screenshots.length > 0 && (
+            <div className="shot-thumbs">
+              {screenshots.map((sh) => (
+                <div className="shot-thumb" key={sh.id}>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src={sh.dataUrls[0]} alt={sh.name} />
+                  <span>
+                    {sh.name}
+                    {sh.dataUrls.length > 1 ? ` (${sh.dataUrls.length}段长图)` : ""}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={`移除 ${sh.name}`}
+                    disabled={analyzing}
+                    onClick={() => setScreenshots((prevList) => prevList.filter((x) => x.id !== sh.id))}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              ))}
+              <button
+                type="button"
+                className="link"
+                disabled={analyzing}
+                onClick={() => runAIDiagnosis()}
+              >
+                <Sparkles size={13} /> 重新识别截图
+              </button>
+            </div>
+          )}
+        </div>
+
         <div className="jd-box">
-          <Field label="招聘 JD 原文（或先在下方填公开链接后点 AI 识别）" hint="粘贴后即刻本地提取基础信息；点击「AI 深度诊断」可跨行业识别技能并生成四分类匹配结论。">
+          <Field label="招聘 JD 原文（识别截图后自动填入，也可直接粘贴文字或填下方链接）" hint="粘贴文字即刻本地提取基础信息；点击「AI 深度诊断」可跨行业提取技能并生成四分类匹配结论。">
             <textarea
               required
               rows={5}
               maxLength={40000}
               value={v.jd}
-              placeholder={"粘贴任意行业或技术岗位的招聘信息，例如：\n公司：美团\n岗位：后端开发实习生 / AI 产品经理实习生\n岗位要求：2028届本科及以上，每周实习4天…"}
+              placeholder={"粘贴任意行业或技术岗位的招聘信息（若上方上传或 Ctrl+V 粘贴了截图，识别出的原文会自动填到这里）…"}
               onChange={(e) => extractLocal(e.target.value)}
             />
           </Field>
           <div className="links mt-sm">
-            <button type="button" className="primary sm-btn" disabled={analyzing} onClick={runAIDiagnosis}>
+            <button type="button" className="primary sm-btn" disabled={analyzing} onClick={() => runAIDiagnosis()}>
               {analyzing ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
-              {analyzing ? "AI 正在做四分类诊断…" : "AI 深度识别与匹配诊断"}
+              {analyzing ? analyzeHint || "AI 正在诊断…" : "AI 深度识别与匹配诊断"}
             </button>
             <button
               type="button"
@@ -248,6 +379,22 @@ function JobForm({ id }) {
             </button>
           </div>
         </div>
+
+        {err && (
+          <div className="gate-box">
+            <AlertTriangle size={16} />
+            <div style={{ flex: 1 }}>
+              <span>{err}</span>
+              {["MISSING_API_KEY", "VISION_NOT_SUPPORTED", "AUTH_FAILED", "MODEL_NOT_FOUND"].includes(errCode) && (
+                <div className="mt-sm">
+                  <button type="button" className="secondary sm-btn" onClick={() => open({ type: "settings" })}>
+                    <KeyRound size={13} /> 打开 AI 与识图模型配置
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {v.verdict && (
           <div className="info-banner">
@@ -317,7 +464,6 @@ function JobForm({ id }) {
             纳入能力统计与备战计划
           </label>
         </div>
-        {err && <p className="error">{err}</p>}
       </div>
       <Footer
         busyOverride={analyzing}
@@ -1195,17 +1341,24 @@ function AISettingsModal() {
   const [testResult, setTestResult] = useState(null);
 
   function applyPreset(p) {
-    setCfg((prev) => ({ ...prev, baseUrl: p.baseUrl, model: p.model }));
+    setCfg((prev) => ({
+      ...prev,
+      baseUrl: p.baseUrl,
+      model: p.model,
+      visionModel: p.visionModel ?? prev.visionModel,
+    }));
   }
 
   async function runTest(target) {
     setTesting(target);
     setTestResult(null);
     try {
+      const payload =
+        target === "vision" ? { target: "vision", image: makeVisionTestImage() } : { target };
       const res = await fetch("/api/ai/ping", {
         method: "POST",
         headers: buildAIHeaders(cfg),
-        body: JSON.stringify({ target }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -1214,6 +1367,11 @@ function AISettingsModal() {
         setTestResult({
           ok: true,
           text: `联网搜索（${data.provider}）连接成功！返回 ${data.count} 条测试结果，耗时 ${data.latencyMs}ms`,
+        });
+      } else if (target === "vision") {
+        setTestResult({
+          ok: true,
+          text: `识图模型（${data.model}）看图成功！识别结果：「${data.reply}」，耗时 ${data.latencyMs}ms`,
         });
       } else {
         setTestResult({
@@ -1308,6 +1466,23 @@ function AISettingsModal() {
           </div>
         </Field>
 
+        <Field
+          label="识图视觉模型 (Vision Model，选填 · 用于识别岗位 JD 截图)"
+          hint="若主模型本身支持视觉（如 gpt-4.1-mini / gemini-2.5-flash / qwen-vl-max / claude）可留空；若主模型为纯文本（如官方 deepseek-chat），请填同平台支持看图的模型名（如 qwen-vl-plus / glm-4v-plus）。"
+        >
+          <div className="input-row">
+            <input
+              value={cfg.visionModel || ""}
+              onChange={(e) => setCfg({ ...cfg, visionModel: e.target.value })}
+              placeholder={serverCaps?.defaultVisionModel || "留空则复用上方主模型识图"}
+            />
+            <button type="button" className="secondary" disabled={Boolean(testing)} onClick={() => runTest("vision")}>
+              {testing === "vision" ? <Loader2 size={15} className="spin" /> : <Camera size={15} />}
+              测试识图
+            </button>
+          </div>
+        </Field>
+
         <div className="form-grid">
           <Field label="联网搜岗引擎（可选）">
             <select
@@ -1359,6 +1534,7 @@ function AISettingsModal() {
               baseUrl: "",
               apiKey: "",
               model: "",
+              visionModel: "",
               searchProvider: "bocha",
               searchApiKey: "",
               githubToken: "",

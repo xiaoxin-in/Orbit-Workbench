@@ -6,6 +6,8 @@
 LLM_BASE_URL=https://api.deepseek.com/v1
 LLM_API_KEY=
 LLM_MODEL=deepseek-chat
+# 可选：用于「识别岗位 JD 截图」的多模态视觉模型（若主模型本身支持看图如 gpt-4.1-mini / gemini-2.5-flash / qwen-vl-max 可留空）
+LLM_VISION_MODEL=
 
 # 常用国内/海外兼容地址参考：
 # DeepSeek:   https://api.deepseek.com/v1                        模型: deepseek-chat

@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowUpRight,
   CalendarDays,
+  Camera,
   ChartNoAxesColumnIncreasing,
   Check,
   ChevronLeft,
@@ -202,6 +203,9 @@ export function Jobs() {
             </p>
           </div>
           <div className="links">
+            <button className="secondary" onClick={() => open({ type: "job" })}>
+              <Camera size={15} /> 截图识别录入
+            </button>
             <button
               className={toolTab === "discover" ? "primary" : "secondary"}
               onClick={() => setToolTab(toolTab === "discover" ? "" : "discover")}
